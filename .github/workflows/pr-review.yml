@@ -1,0 +1,124 @@
+name: Dual strategy PR review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_SERVER_URL: ${{ secrets.PR_SERVER_URL }}
+      PR_SERVER_API_KEY: ${{ secrets.PR_SERVER_API_KEY }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      REPOSITORY_URL: https://github.com/${{ github.repository }}
+
+    steps:
+      - name: Check out the reviewed commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Submit and wait for both reviews
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -n "$PR_SERVER_URL"
+          test -n "$PR_SERVER_API_KEY"
+
+          request_body=$(jq -n \
+            --arg repository "$REPOSITORY_URL" \
+            --argjson pr_number "$PR_NUMBER" \
+            --arg head_sha "$HEAD_SHA" \
+            --rawfile general review-specs/general.md \
+            --rawfile security review-specs/security.md \
+            '{repository: $repository, pr_number: $pr_number, head_sha: $head_sha,
+              reviews: [
+                {id: "general", spec: $general},
+                {id: "security", spec: $security}
+              ]}')
+
+          idempotency_key="${GITHUB_REPOSITORY}:${PR_NUMBER}:${HEAD_SHA}"
+          create_status=$(curl --silent --show-error \
+            --output create-response.json \
+            --write-out '%{http_code}' \
+            --request POST \
+            --header "Authorization: Bearer $PR_SERVER_API_KEY" \
+            --header "Idempotency-Key: $idempotency_key" \
+            --header 'Content-Type: application/json' \
+            --data "$request_body" \
+            "${PR_SERVER_URL%/}/v1/pr-reviews")
+
+          if [[ "$create_status" != "202" ]]; then
+            jq . create-response.json
+            exit 1
+          fi
+
+          job_id=$(jq -er '.job_id' create-response.json)
+          for _ in $(seq 1 90); do
+            curl --silent --show-error --fail \
+              --header "Authorization: Bearer $PR_SERVER_API_KEY" \
+              "${PR_SERVER_URL%/}/v1/pr-reviews/$job_id" \
+              --output review-result.json
+
+            status=$(jq -er '.status' review-result.json)
+            case "$status" in
+              completed) break ;;
+              partial_failed|failed)
+                jq . review-result.json
+                exit 1
+                ;;
+            esac
+            sleep 10
+          done
+
+          test "$(jq -r '.status' review-result.json)" = "completed"
+          jq -er '.reviews[] | select(.id == "general" and .status == "completed") | .body' \
+            review-result.json > general-review.md
+          jq -er '.reviews[] | select(.id == "security" and .status == "completed") | .body' \
+            review-result.json > security-review.md
+
+      - name: Publish two independent review comments
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          publish_review() {
+            local strategy="$1"
+            local title="$2"
+            local review_file="$3"
+            local marker="<!-- strategy-review:${strategy} -->"
+            local body_file
+            local comment_id
+
+            body_file=$(mktemp)
+            printf '%s\n\n## %s\n\n' "$marker" "$title" > "$body_file"
+            sed '/^[[:space:]]*$/N;/^\n$/D' "$review_file" >> "$body_file"
+
+            comment_id=$(gh api \
+              "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+              --paginate \
+              --jq ".[] | select(.body | startswith(\"$marker\")) | .id" \
+              | head -n 1)
+
+            if [[ -n "$comment_id" ]]; then
+              gh api --method PATCH \
+                "repos/$GITHUB_REPOSITORY/issues/comments/$comment_id" \
+                --field "body=$(<"$body_file")" >/dev/null
+            else
+              gh pr comment "$PR_NUMBER" \
+                --repo "$GITHUB_REPOSITORY" \
+                --body-file "$body_file"
+            fi
+          }
+
+          publish_review general "General review" general-review.md
+          publish_review security "Security review" security-review.md
